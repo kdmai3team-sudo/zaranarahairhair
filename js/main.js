@@ -1,436 +1,629 @@
-/* Main game loop: webcam, MediaPipe Face Mesh, hair simulation, interaction. */
-(function () {
-  'use strict';
+/* Salon game main loop:
+   - webcam → MediaPipe Tasks Vision (face + hand)
+   - face landmarks → head crown anchor
+   - hair physics on Canvas2D
+   - left-side tool rail (scissors / dryer / clipper)
+   - hand-gesture interactions:
+       - pointing index over a tool icon → pick it up
+       - pinch (thumb+index) on bare hand → grab and lift hair
+       - scissors pinch → cut at finger position
+       - clipper near hair → continuous cut
+       - dryer near hair → directional wind
+*/
 
-  const video = document.getElementById('video');
-  const canvas = document.getElementById('canvas');
-  const ctx = canvas.getContext('2d');
-  const loading = document.getElementById('loading');
-  const loadingText = document.getElementById('loading-text');
-  const startBtn = document.getElementById('start-btn');
-  const hint = document.getElementById('hint');
+import { HairSystem } from './hair.js';
+import { VisionTracker } from './tracker.js';
 
-  // ---------- Canvas sizing ----------
-  let dpr = Math.min(window.devicePixelRatio || 1, 2);
+// ---------- DOM ----------
+const video = document.getElementById('video');
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const loading = document.getElementById('loading');
+const loadingText = document.getElementById('loading-text');
+const startBtn = document.getElementById('start-btn');
+const hint = document.getElementById('hint');
 
-  function resize() {
-    dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = window.innerWidth;
-    const h = window.innerHeight;
-    canvas.width = w * dpr;
-    canvas.height = h * dpr;
-    canvas.style.width = w + 'px';
-    canvas.style.height = h + 'px';
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+// ---------- Canvas sizing ----------
+let dpr = Math.min(window.devicePixelRatio || 1, 2);
+let SW = window.innerWidth, SH = window.innerHeight;
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  SW = window.innerWidth;
+  SH = window.innerHeight;
+  canvas.width = SW * dpr;
+  canvas.height = SH * dpr;
+  canvas.style.width = SW + 'px';
+  canvas.style.height = SH + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+resize();
+window.addEventListener('resize', () => { resize(); placeToolbox(); });
+
+// ---------- Tools ----------
+const TOOL_DEFS = [
+  { id: 'scissors', src: 'assets/scissors.png',
+    anchor: { x: 0.50, y: 0.58 },          // pivot of the scissors
+    activeEndAngle: -Math.PI / 2,           // blades point up in source image
+    activeOffset: 0.36,                     // where the blade tip is (fraction of size)
+    label: '가위' },
+  { id: 'dryer',    src: 'assets/dryer.png',
+    anchor: { x: 0.54, y: 0.72 },          // handle grip
+    activeEndAngle:  Math.PI,               // nozzle faces left in source
+    activeOffset: 0.42,                     // nozzle distance from anchor
+    label: '드라이기' },
+  { id: 'clipper',  src: 'assets/clipper.png',
+    anchor: { x: 0.50, y: 0.55 },          // body center
+    activeEndAngle: -Math.PI / 2,           // blade points up
+    activeOffset: 0.42,
+    label: '이발기' },
+];
+
+const tools = TOOL_DEFS.map(def => ({
+  ...def,
+  image: null,
+  loaded: false,
+  rail: { x: 0, y: 0, size: 96 },           // position in toolbox rail
+  hover: 0,                                 // 0..1 selection progress
+  takenBy: null,                            // hand index that holds it, or null
+}));
+
+function placeToolbox() {
+  const margin = 22;
+  const size = Math.min(110, Math.max(76, SH * 0.13));
+  const totalH = tools.length * size + (tools.length - 1) * 18;
+  const startY = (SH - totalH) * 0.5;
+  for (let i = 0; i < tools.length; i++) {
+    tools[i].rail.size = size;
+    tools[i].rail.x = margin + size / 2;
+    tools[i].rail.y = startY + i * (size + 18) + size / 2;
   }
-  resize();
-  window.addEventListener('resize', resize);
+}
+placeToolbox();
 
-  // ---------- Hair setup ----------
-  const NUM_STRANDS = 90;
-  const strands = [];
+function loadTools() {
+  return Promise.all(tools.map(t => new Promise((res, rej) => {
+    const img = new Image();
+    img.onload = () => { t.image = img; t.loaded = true; res(); };
+    img.onerror = rej;
+    img.src = t.src;
+  })));
+}
 
-  // A palette of dark hair tones with slight variation for depth.
-  function strandColors(i) {
-    const tones = [
-      ['rgba(20, 14, 10, 0.95)', 'rgba(120, 88, 64, 0.32)'],
-      ['rgba(30, 22, 16, 0.92)', 'rgba(140, 100, 75, 0.30)'],
-      ['rgba(15, 10, 8,  0.95)', 'rgba(100, 72, 55, 0.28)'],
-      ['rgba(40, 28, 20, 0.90)', 'rgba(155, 115, 85, 0.32)'],
-    ];
-    return tones[i % tones.length];
+// ---------- Head model (smoothed) ----------
+const head = {
+  cx: SW * 0.5, cy: SH * 0.34,
+  width: SW * 0.32,
+  angle: 0,
+  detected: false,
+  lostFrames: 0,
+};
+
+function defaultHead() {
+  head.cx = SW * 0.5;
+  head.cy = SH * 0.34;
+  head.width = Math.min(SW, SH) * 0.34;
+  head.angle = 0;
+}
+defaultHead();
+window.addEventListener('resize', defaultHead);
+
+// ---------- Coordinate mapping (normalized → canvas px, object-fit:cover) ----------
+function vidToCanvas(nx, ny) {
+  const vw = video.videoWidth || 640;
+  const vh = video.videoHeight || 480;
+  const scale = Math.max(SW / vw, SH / vh);
+  const dx = (SW - vw * scale) * 0.5;
+  const dy = (SH - vh * scale) * 0.5;
+  return { x: nx * vw * scale + dx, y: ny * vh * scale + dy };
+}
+function vidScalar(n) {
+  const vw = video.videoWidth || 640;
+  const vh = video.videoHeight || 480;
+  return n * Math.max(SW / vw, SH / vh) * Math.max(vw, vh);
+}
+
+// ---------- Hair ----------
+const hair = new HairSystem({ count: 140 });
+hair.bindRoots(head);
+for (const s of hair.strands) s.reset(s.points[0].x, s.points[0].y);
+
+// ---------- Hand state ----------
+/* Maintain stable hand records keyed by handedness so we don't lose tool
+   ownership when MediaPipe reorders detections. */
+const handState = {
+  Left:  newHand('Left'),
+  Right: newHand('Right'),
+};
+
+function newHand(handedness) {
+  return {
+    handedness,
+    present: false,
+    lostFrames: 999,
+    pos: { x: SW / 2, y: SH / 2 },          // smoothed canvas position (index tip)
+    prevPos: { x: SW / 2, y: SH / 2 },
+    wrist: { x: SW / 2, y: SH / 2 + 60 },
+    pinchPoint: { x: SW / 2, y: SH / 2 },
+    direction: 0,                           // wrist→indexTip angle
+    gesture: { pinch: false, pinchStrength: 0, point: false, open: false },
+    pinchEdge: false,                       // rising edge of pinch this frame
+    tool: null,                             // tool id currently held
+    hoverToolId: null,                      // tool slot the index is currently over
+    hoverProgress: 0,                       // 0..1 dwell time before picking
+    pinchPrev: false,
+    openMs: 0,                              // accumulated open-palm time
+  };
+}
+
+// ---------- Render ----------
+let lastTime = performance.now();
+function frame(t) {
+  const dt = Math.min(50, t - lastTime);
+  lastTime = t;
+
+  if (tracker.ready) tracker.detect(t);
+  updateHead();
+  updateHands(dt);
+
+  // hair root binding + interactions
+  hair.bindRoots(head);
+  applyInteractions();
+  windT += 0.012;
+  const ambient = Math.sin(windT) * 0.18 + Math.sin(windT * 0.37) * 0.12;
+  hair.update(ambient);
+
+  draw();
+  requestAnimationFrame(frame);
+}
+
+let windT = 0;
+
+function updateHead() {
+  if (!tracker.face) {
+    head.lostFrames++;
+    return;
+  }
+  const f = tracker.face;
+  const c = vidToCanvas(f.cx, f.cy);
+  // width in canvas px (face span is normalized; use vidScalar-like math)
+  const r = vidToCanvas(f.landmarks[234].x, f.landmarks[234].y);
+  const l = vidToCanvas(f.landmarks[454].x, f.landmarks[454].y);
+  const widthPx = Math.hypot(l.x - r.x, l.y - r.y);
+  const anglePx = Math.atan2(l.y - r.y, l.x - r.x);
+
+  const k = head.detected ? 0.32 : 1.0;
+  head.cx += (c.x - head.cx) * k;
+  head.cy += (c.y - head.cy) * k;
+  head.width += (widthPx - head.width) * k;
+  head.angle += (anglePx - head.angle) * k;
+  head.detected = true;
+  head.lostFrames = 0;
+}
+
+function updateHands(dt) {
+  // Mark all not-present
+  for (const h of Object.values(handState)) {
+    h.lostFrames++;
+    h.pinchPrev = h.gesture.pinch;
   }
 
-  function buildStrands() {
-    strands.length = 0;
-    for (let i = 0; i < NUM_STRANDS; i++) {
-      const [color, highlight] = strandColors(i);
-      strands.push(new HairStrand(0, 0, {
-        segments: 30 + Math.floor(Math.random() * 6),
-        segLen: 8 + Math.random() * 2,
-        thickness: 1.2 + Math.random() * 1.2,
-        color,
-        highlight,
-      }));
+  for (const det of tracker.hands) {
+    const slot = handState[det.handedness] || handState.Right;
+    const tip = vidToCanvas(det.indexTip.x, det.indexTip.y);
+    const wrist = vidToCanvas(det.wrist.x, det.wrist.y);
+    const pinch = vidToCanvas(det.pinchPoint.x, det.pinchPoint.y);
+
+    const k = slot.lostFrames > 4 ? 1.0 : 0.45;
+    slot.prevPos.x = slot.pos.x;
+    slot.prevPos.y = slot.pos.y;
+    slot.pos.x += (tip.x - slot.pos.x) * k;
+    slot.pos.y += (tip.y - slot.pos.y) * k;
+    slot.wrist.x += (wrist.x - slot.wrist.x) * k;
+    slot.wrist.y += (wrist.y - slot.wrist.y) * k;
+    slot.pinchPoint.x += (pinch.x - slot.pinchPoint.x) * k;
+    slot.pinchPoint.y += (pinch.y - slot.pinchPoint.y) * k;
+    slot.direction = Math.atan2(slot.pos.y - slot.wrist.y, slot.pos.x - slot.wrist.x);
+    slot.gesture = det.gesture;
+    slot.present = true;
+    slot.lostFrames = 0;
+
+    slot.pinchEdge = !slot.pinchPrev && slot.gesture.pinch;
+  }
+
+  for (const h of Object.values(handState)) {
+    if (h.lostFrames > 8) {
+      h.present = false;
+      h.tool = null;          // a hand that left returns its tool to the rail
+      h.hoverProgress = 0;
+      h.hoverToolId = null;
     }
   }
-  buildStrands();
 
-  // Each strand has a "scalp slot" – a position along an arc on the head.
-  // We compute world-space root positions every frame from the face landmarks.
-  // slot range -1..1 (left to right across the scalp)
-  const slots = strands.map((_, i) => {
-    return -1 + (2 * i) / (NUM_STRANDS - 1) + (Math.random() - 0.5) * 0.02;
-  });
-
-  // ---------- Face tracking ----------
-  // Default head pose if no face is detected — strands hang from a virtual
-  // "wig stand" centered in the upper part of the screen.
-  const head = {
-    cx: 0, cy: 0,
-    width: 240,
-    angle: 0,           // tilt in radians
-    detected: false,
-    smooth: 0,          // detection smoothing
-  };
-
-  function defaultHead() {
-    head.cx = window.innerWidth * 0.5;
-    head.cy = window.innerHeight * 0.32;
-    head.width = Math.min(window.innerWidth, window.innerHeight) * 0.32;
-    head.angle = 0;
-  }
-  defaultHead();
-  window.addEventListener('resize', defaultHead);
-
-  // Map MediaPipe normalized landmark (0..1, in mirrored video) to canvas px.
-  // Video is rendered with `transform: scaleX(-1)` so we mirror x as well.
-  function landmarkToCanvas(lm) {
-    const w = window.innerWidth;
-    const h = window.innerHeight;
-    // Match object-fit: cover scaling between video aspect and screen.
-    const vw = video.videoWidth || 640;
-    const vh = video.videoHeight || 480;
-    const scale = Math.max(w / vw, h / vh);
-    const dx = (w - vw * scale) * 0.5;
-    const dy = (h - vh * scale) * 0.5;
-    // Mirror x:
-    const x = (1 - lm.x) * vw * scale + dx;
-    const y = lm.y * vh * scale + dy;
-    return { x, y };
-  }
-
-  function updateHeadFromLandmarks(landmarks) {
-    // 10 = forehead top center, 152 = chin, 234/454 = right/left ear-ish
-    const fore = landmarkToCanvas(landmarks[10]);
-    const chin = landmarkToCanvas(landmarks[152]);
-    const right = landmarkToCanvas(landmarks[234]);
-    const left = landmarkToCanvas(landmarks[454]);
-
-    const cx = (right.x + left.x) * 0.5;
-    const cy = (fore.y + chin.y) * 0.5;
-    const width = Math.hypot(left.x - right.x, left.y - right.y);
-    const angle = Math.atan2(left.y - right.y, left.x - right.x);
-
-    // Smooth toward the new pose.
-    const k = 0.35;
-    head.cx += (cx - head.cx) * k;
-    head.cy += (cy - head.cy) * k;
-    head.width += (width - head.width) * k;
-    head.angle += (angle - head.angle) * k;
-    head.detected = true;
-    head.smooth = Math.min(1, head.smooth + 0.05);
-  }
-
-  // ---------- Compute strand root for a given slot ----------
-  // The scalp arc sits on top of the head, parameterized by slot in [-1,1].
-  function rootForSlot(slot) {
-    // Arc spans from one temple to the other across the top of the head.
-    const arcAngle = slot * (Math.PI * 0.55); // -100°..+100°
-    // local (x,y) before tilt: x = horizontal offset, y = vertical (up is -)
-    const r = head.width * 0.52;
-    const lx = Math.sin(arcAngle) * r;
-    const ly = -Math.cos(arcAngle) * r * 0.85; // slightly flatter dome
-    // Apply head tilt
-    const cosA = Math.cos(head.angle);
-    const sinA = Math.sin(head.angle);
-    const x = head.cx + lx * cosA - ly * sinA;
-    const y = head.cy + lx * sinA + ly * cosA;
-    return { x, y };
-  }
-
-  // ---------- Interaction ----------
-  let tool = 'hand';
-  const buttons = document.querySelectorAll('.tool');
-  buttons.forEach(b => {
-    b.addEventListener('click', () => {
-      const t = b.dataset.tool;
-      if (t === 'reset') {
-        for (let i = 0; i < strands.length; i++) {
-          const r = rootForSlot(slots[i]);
-          strands[i].reset(r.x, r.y);
-        }
-        return;
+  // Open-palm release: hold an open hand to drop the carried tool back to its rail.
+  for (const h of Object.values(handState)) {
+    if (!h.present) continue;
+    if (h.tool && h.gesture.open) {
+      h.openMs += dt;
+      if (h.openMs > 360) {
+        h.tool = null;
+        h.openMs = 0;
+        h.hoverProgress = 0;
+        h.hoverToolId = null;
       }
-      tool = t;
-      buttons.forEach(x => x.classList.toggle('active', x === b));
-      canvas.classList.remove('tool-scissors', 'tool-perm');
-      if (t === 'scissors') canvas.classList.add('tool-scissors');
-      else if (t === 'perm') canvas.classList.add('tool-perm');
-      hint.classList.add('fade');
-    });
-  });
-
-  // Pointer state for grab/cut/perm.
-  const pointer = {
-    active: false,
-    x: 0, y: 0,
-    px: 0, py: 0,
-    grabRadius: 70,
-    grabbed: [],   // {strand, index, offsetX, offsetY}
-  };
-
-  function pointerPos(e) {
-    const rect = canvas.getBoundingClientRect();
-    const t = e.touches ? e.touches[0] : e;
-    return { x: t.clientX - rect.left, y: t.clientY - rect.top };
+    } else {
+      h.openMs = Math.max(0, h.openMs - dt * 1.4);
+    }
   }
 
-  function onDown(e) {
-    e.preventDefault();
-    const { x, y } = pointerPos(e);
-    pointer.active = true;
-    pointer.x = pointer.px = x;
-    pointer.y = pointer.py = y;
-    canvas.classList.add('grabbing');
+  // Tool selection by dwelling a pointing index over a tool icon.
+  for (const h of Object.values(handState)) {
+    if (!h.present) continue;
+    const isPointing = h.gesture.point;
 
-    if (tool === 'hand') {
-      pointer.grabbed = [];
-      for (const s of strands) {
-        for (let i = 1; i < s.alive; i++) {
-          const p = s.points[i];
-          const dx = p.x - x;
-          const dy = p.y - y;
-          if (dx * dx + dy * dy < pointer.grabRadius * pointer.grabRadius) {
-            pointer.grabbed.push({
-              strand: s, index: i,
-              ox: p.x - x, oy: p.y - y,
-              w: 1 - Math.sqrt(dx * dx + dy * dy) / pointer.grabRadius,
-            });
+    // What tool slot is the fingertip over?
+    let over = null;
+    for (const t of tools) {
+      const dx = h.pos.x - t.rail.x;
+      const dy = h.pos.y - t.rail.y;
+      if (dx * dx + dy * dy < (t.rail.size * 0.55) ** 2) {
+        over = t;
+        break;
+      }
+    }
+
+    if (isPointing && over) {
+      if (h.hoverToolId !== over.id) {
+        h.hoverToolId = over.id;
+        h.hoverProgress = 0;
+      }
+      h.hoverProgress = Math.min(1, h.hoverProgress + dt / 320);  // 320ms dwell
+      if (h.hoverProgress >= 1 && h.tool !== over.id) {
+        // If another hand had it, take it.
+        for (const t of tools) {
+          if (t.id === over.id) t.takenBy = h.handedness;
+          if (t.takenBy === h.handedness && t.id !== over.id) {
+            // shouldn't happen but be safe
           }
         }
-      }
-    } else if (tool === 'scissors') {
-      cutAt(x, y);
-    } else if (tool === 'perm') {
-      permAt(x, y);
-    }
-    hint.classList.add('fade');
-  }
-
-  function onMove(e) {
-    if (!pointer.active) return;
-    e.preventDefault();
-    const { x, y } = pointerPos(e);
-    pointer.px = pointer.x;
-    pointer.py = pointer.y;
-    pointer.x = x;
-    pointer.y = y;
-
-    if (tool === 'scissors') cutSegment(pointer.px, pointer.py, x, y);
-    else if (tool === 'perm') permAt(x, y);
-  }
-
-  function onUp() {
-    pointer.active = false;
-    pointer.grabbed = [];
-    canvas.classList.remove('grabbing');
-  }
-
-  canvas.addEventListener('mousedown', onDown);
-  canvas.addEventListener('mousemove', onMove);
-  window.addEventListener('mouseup', onUp);
-  canvas.addEventListener('touchstart', onDown, { passive: false });
-  canvas.addEventListener('touchmove', onMove, { passive: false });
-  window.addEventListener('touchend', onUp);
-
-  function applyGrab() {
-    if (!pointer.active || tool !== 'hand') return;
-    for (const g of pointer.grabbed) {
-      if (g.index >= g.strand.alive) continue;
-      const p = g.strand.points[g.index];
-      const tx = pointer.x + g.ox;
-      const ty = pointer.y + g.oy;
-      // Pull weighted toward the target so multiple grabbed points
-      // give a soft, hand-like feel rather than rigid dragging.
-      p.x += (tx - p.x) * 0.6 * g.w;
-      p.y += (ty - p.y) * 0.6 * g.w;
-    }
-  }
-
-  function cutAt(x, y) {
-    const r = 22;
-    for (const s of strands) {
-      for (let i = 1; i < s.alive; i++) {
-        const p = s.points[i];
-        const dx = p.x - x;
-        const dy = p.y - y;
-        if (dx * dx + dy * dy < r * r) {
-          s.cutAt(i);
-          break;
+        h.tool = over.id;
+        // The previous holder of this tool keeps holding nothing.
+        for (const other of Object.values(handState)) {
+          if (other !== h && other.tool === over.id) other.tool = null;
         }
       }
+    } else {
+      h.hoverToolId = null;
+      h.hoverProgress = Math.max(0, h.hoverProgress - dt / 220);
     }
   }
 
-  // Segment-based cut: detect strand crossings between two pointer samples,
-  // so quick scissor swipes cleanly slice anything they cross.
-  function cutSegment(x1, y1, x2, y2) {
-    for (const s of strands) {
-      for (let i = 1; i < s.alive; i++) {
-        const a = s.points[i - 1];
-        const b = s.points[i];
-        if (segmentsIntersect(x1, y1, x2, y2, a.x, a.y, b.x, b.y)) {
-          s.cutAt(i);
-          break;
+  // takenBy is set to whichever hand currently owns the tool.
+  for (const t of tools) {
+    let owner = null;
+    for (const h of Object.values(handState)) {
+      if (h.present && h.tool === t.id) { owner = h.handedness; break; }
+    }
+    t.takenBy = owner;
+  }
+}
+
+function applyInteractions() {
+  for (const h of Object.values(handState)) {
+    if (!h.present) continue;
+
+    const dirX = Math.cos(h.direction);
+    const dirY = Math.sin(h.direction);
+
+    if (!h.tool) {
+      // Bare hand: pinch grabs and lifts hair near the pinch point
+      if (h.gesture.pinch) {
+        const radius = 65 + h.gesture.pinchStrength * 25;
+        hair.pinch(h.pinchPoint.x, h.pinchPoint.y, radius, 0.55);
+      }
+    } else if (h.tool === 'scissors') {
+      const t = tools.find(t => t.id === 'scissors');
+      const size = h.size = toolSize(h);
+      const reach = size * t.activeOffset;
+      const tipX = h.pos.x + dirX * reach;
+      const tipY = h.pos.y + dirY * reach;
+      // Cut on a fresh pinch (rising edge) AND while continuing pinch by sweeping
+      if (h.pinchEdge) {
+        hair.cutAround(tipX, tipY, 26);
+      } else if (h.gesture.pinch) {
+        // Sweep cut: connect previous tip and current tip
+        const pdx = h.pos.x - h.prevPos.x;
+        const pdy = h.pos.y - h.prevPos.y;
+        if (pdx * pdx + pdy * pdy > 4) {
+          const prevTipX = h.prevPos.x + dirX * reach;
+          const prevTipY = h.prevPos.y + dirY * reach;
+          hair.cutLine({ x: prevTipX, y: prevTipY }, { x: tipX, y: tipY });
         }
       }
-    }
-  }
-
-  function segmentsIntersect(ax, ay, bx, by, cx, cy, dx, dy) {
-    const d = (bx - ax) * (dy - cy) - (by - ay) * (dx - cx);
-    if (Math.abs(d) < 1e-6) return false;
-    const t = ((cx - ax) * (dy - cy) - (cy - ay) * (dx - cx)) / d;
-    const u = ((cx - ax) * (by - ay) - (cy - ay) * (bx - ax)) / d;
-    return t >= 0 && t <= 1 && u >= 0 && u <= 1;
-  }
-
-  function permAt(x, y) {
-    const r = 90;
-    for (const s of strands) {
-      // Closest point on strand to (x,y)
-      let nearest = Infinity;
-      for (let i = 1; i < s.alive; i++) {
-        const p = s.points[i];
-        const dx = p.x - x;
-        const dy = p.y - y;
-        const d2 = dx * dx + dy * dy;
-        if (d2 < nearest) nearest = d2;
+    } else if (h.tool === 'clipper') {
+      const t = tools.find(t => t.id === 'clipper');
+      const size = h.size = toolSize(h);
+      const reach = size * t.activeOffset;
+      const tipX = h.pos.x + dirX * reach;
+      const tipY = h.pos.y + dirY * reach;
+      // Clipper: continuous cut where the blade is, with sweep support
+      const pdx = h.pos.x - h.prevPos.x;
+      const pdy = h.pos.y - h.prevPos.y;
+      const moving = pdx * pdx + pdy * pdy > 1;
+      if (moving) {
+        const prevTipX = h.prevPos.x + dirX * reach;
+        const prevTipY = h.prevPos.y + dirY * reach;
+        hair.cutLine({ x: prevTipX, y: prevTipY }, { x: tipX, y: tipY });
       }
-      if (nearest < r * r) {
-        s.permBy(0.04);
-      }
+      hair.cutAround(tipX, tipY, 22);
+    } else if (h.tool === 'dryer') {
+      const t = tools.find(t => t.id === 'dryer');
+      const size = h.size = toolSize(h);
+      const reach = size * t.activeOffset;
+      const nozzleX = h.pos.x + dirX * reach;
+      const nozzleY = h.pos.y + dirY * reach;
+      hair.blow(nozzleX, nozzleY, dirX, dirY, 4.2, size * 1.6);
     }
   }
+}
 
-  // ---------- Render ----------
-  let windT = 0;
-  function render() {
-    // For each strand, snap root to current scalp position.
-    for (let i = 0; i < strands.length; i++) {
-      const r = rootForSlot(slots[i]);
-      strands[i].setRoot(r.x, r.y);
-    }
+function toolSize(h) {
+  // Pick a tool size relative to hand "span"
+  const span = Math.max(60, Math.hypot(h.pos.x - h.wrist.x, h.pos.y - h.wrist.y));
+  return Math.min(220, Math.max(120, span * 1.7));
+}
 
-    // Wind: gentle, time-varying
-    windT += 0.012;
-    const wind = Math.sin(windT) * 0.18 + Math.sin(windT * 0.37) * 0.12;
+// ---------- Drawing ----------
+function draw() {
+  ctx.clearRect(0, 0, SW, SH);
 
-    applyGrab();
+  // Subtle dark vignette so video reads softer
+  drawVignette();
 
-    for (const s of strands) s.update(1 / 60, wind);
+  // Soft scalp shadow under the hair mass
+  if (head.detected) drawScalpShadow();
 
-    // Draw
-    ctx.clearRect(0, 0, canvas.width / dpr, canvas.height / dpr);
+  hair.draw(ctx);
 
-    // Soft shadow under the hair mass for grounding.
-    drawScalpShadow();
+  drawToolRail();
+  drawCarriedTools();
+  drawHandCursors();
 
-    for (const s of strands) s.draw(ctx);
+  if (!head.detected) drawNoFaceHint();
+}
 
-    drawCursor();
+function drawVignette() {
+  const g = ctx.createRadialGradient(SW * 0.5, SH * 0.45, SH * 0.2, SW * 0.5, SH * 0.5, SH * 0.7);
+  g.addColorStop(0, 'rgba(0,0,0,0)');
+  g.addColorStop(1, 'rgba(0,0,0,0.45)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, SW, SH);
+}
 
-    requestAnimationFrame(render);
-  }
+function drawScalpShadow() {
+  ctx.save();
+  ctx.translate(head.cx, head.cy);
+  ctx.rotate(head.angle);
+  const g = ctx.createRadialGradient(0, -head.width * 0.04, head.width * 0.1,
+                                     0, 0, head.width * 0.7);
+  g.addColorStop(0, 'rgba(20, 14, 10, 0.65)');
+  g.addColorStop(1, 'rgba(20, 14, 10, 0)');
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.ellipse(0, -head.width * 0.04,
+              head.width * 0.55, head.width * 0.42, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
 
-  function drawScalpShadow() {
-    // Subtle dome behind strands suggesting hair volume on top of the scalp.
-    const g = ctx.createRadialGradient(
-      head.cx, head.cy - head.width * 0.05, head.width * 0.1,
-      head.cx, head.cy, head.width * 0.7
-    );
-    g.addColorStop(0, 'rgba(20, 14, 10, 0.65)');
-    g.addColorStop(1, 'rgba(20, 14, 10, 0)');
-    ctx.fillStyle = g;
-    ctx.beginPath();
-    ctx.ellipse(head.cx, head.cy - head.width * 0.05,
-                head.width * 0.55, head.width * 0.4,
-                head.angle, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  function drawCursor() {
-    if (!pointer.active) return;
+function drawToolRail() {
+  for (const t of tools) {
+    const inHand = t.takenBy !== null;
+    const cx = t.rail.x, cy = t.rail.y, s = t.rail.size;
+    // Slot background
     ctx.save();
-    if (tool === 'hand') {
-      ctx.strokeStyle = 'rgba(255,255,255,0.55)';
-      ctx.lineWidth = 1.5;
+    ctx.fillStyle = 'rgba(20, 18, 28, 0.55)';
+    ctx.strokeStyle = inHand ? 'rgba(255, 255, 255, 0.10)' : 'rgba(255, 255, 255, 0.22)';
+    ctx.lineWidth = 1.5;
+    roundRect(ctx, cx - s / 2, cy - s / 2, s, s, 18);
+    ctx.fill();
+    ctx.stroke();
+
+    // Hover dwell ring
+    let dwell = 0;
+    for (const h of Object.values(handState)) {
+      if (h.hoverToolId === t.id) dwell = Math.max(dwell, h.hoverProgress);
+    }
+    if (dwell > 0.02) {
       ctx.beginPath();
-      ctx.arc(pointer.x, pointer.y, pointer.grabRadius, 0, Math.PI * 2);
+      ctx.arc(cx, cy, s * 0.48, -Math.PI / 2, -Math.PI / 2 + dwell * Math.PI * 2);
+      ctx.strokeStyle = 'rgba(255, 209, 220, 0.9)';
+      ctx.lineWidth = 4;
+      ctx.lineCap = 'round';
       ctx.stroke();
-    } else if (tool === 'scissors') {
-      ctx.strokeStyle = 'rgba(255, 120, 120, 0.85)';
+    }
+
+    // Icon (hidden when carried)
+    if (!inHand && t.image) {
+      const ps = s * 0.78;
+      ctx.globalAlpha = 1;
+      ctx.drawImage(t.image, cx - ps / 2, cy - ps / 2, ps, ps);
+    } else if (inHand) {
+      ctx.globalAlpha = 0.25;
+      const ps = s * 0.6;
+      if (t.image) ctx.drawImage(t.image, cx - ps / 2, cy - ps / 2, ps, ps);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = 'rgba(255, 209, 220, 0.85)';
+      ctx.font = '600 11px -apple-system, "Pretendard", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('사용 중', cx, cy + s * 0.42);
+    }
+
+    // Label
+    ctx.globalAlpha = 0.85;
+    ctx.fillStyle = '#fff';
+    ctx.font = '600 11px -apple-system, "Pretendard", sans-serif';
+    ctx.textAlign = 'center';
+    if (!inHand) ctx.fillText(t.label, cx, cy + s * 0.42);
+    ctx.restore();
+  }
+}
+
+function drawCarriedTools() {
+  for (const h of Object.values(handState)) {
+    if (!h.present || !h.tool) continue;
+    const t = tools.find(t => t.id === h.tool);
+    if (!t || !t.image) continue;
+
+    const size = toolSize(h);
+    const rotation = h.direction - t.activeEndAngle;
+
+    ctx.save();
+    ctx.translate(h.pos.x, h.pos.y);
+    ctx.rotate(rotation);
+    // shadow
+    ctx.shadowColor = 'rgba(0,0,0,0.5)';
+    ctx.shadowBlur = 16;
+    ctx.shadowOffsetY = 6;
+    // Draw image with anchor at fingertip
+    const ax = -t.anchor.x * size;
+    const ay = -t.anchor.y * size;
+    ctx.drawImage(t.image, ax, ay, size, size);
+    ctx.restore();
+
+    // Dryer wind cone visualization
+    if (h.tool === 'dryer') {
+      const dirX = Math.cos(h.direction), dirY = Math.sin(h.direction);
+      const reach = size * t.activeOffset;
+      const nozzleX = h.pos.x + dirX * reach;
+      const nozzleY = h.pos.y + dirY * reach;
+      drawWindCone(nozzleX, nozzleY, h.direction, size * 1.6);
+    }
+  }
+}
+
+function drawWindCone(x, y, angle, length) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(angle);
+  const g = ctx.createLinearGradient(0, 0, length, 0);
+  g.addColorStop(0, 'rgba(220, 235, 255, 0.30)');
+  g.addColorStop(1, 'rgba(220, 235, 255, 0)');
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.moveTo(0, -10);
+  ctx.lineTo(length, -length * 0.5);
+  ctx.lineTo(length, length * 0.5);
+  ctx.lineTo(0, 10);
+  ctx.closePath();
+  ctx.fill();
+  // gust lines
+  ctx.strokeStyle = 'rgba(220, 235, 255, 0.4)';
+  ctx.lineWidth = 1.5;
+  ctx.lineCap = 'round';
+  for (let i = 0; i < 6; i++) {
+    const t = (windT * 60 + i * 14) % 60 / 60;  // 0..1
+    const xx = t * length;
+    const yy = Math.sin(i * 1.7) * length * 0.35 * (0.4 + t);
+    ctx.globalAlpha = (1 - t) * 0.7;
+    ctx.beginPath();
+    ctx.moveTo(xx, yy - 3);
+    ctx.lineTo(xx + 14, yy - 3);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawHandCursors() {
+  for (const h of Object.values(handState)) {
+    if (!h.present) continue;
+    ctx.save();
+    if (h.tool) {
+      // Subtle dot at fingertip
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.7)';
+      ctx.beginPath();
+      ctx.arc(h.pos.x, h.pos.y, 5, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      // Bare-hand pinch indicator
+      const r = 32 + h.gesture.pinchStrength * 18;
+      ctx.strokeStyle = h.gesture.pinch
+        ? 'rgba(255, 209, 220, 0.95)'
+        : 'rgba(255, 255, 255, 0.5)';
       ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.moveTo(pointer.px, pointer.py);
-      ctx.lineTo(pointer.x, pointer.y);
+      ctx.arc(h.pinchPoint.x, h.pinchPoint.y, r, 0, Math.PI * 2);
       ctx.stroke();
-    } else if (tool === 'perm') {
-      ctx.strokeStyle = 'rgba(216, 163, 255, 0.7)';
-      ctx.lineWidth = 1.5;
+      // Tip dots
+      ctx.fillStyle = 'rgba(255,255,255,0.85)';
       ctx.beginPath();
-      ctx.arc(pointer.x, pointer.y, 90, 0, Math.PI * 2);
-      ctx.stroke();
+      ctx.arc(h.pos.x, h.pos.y, 4, 0, Math.PI * 2);
+      ctx.fill();
     }
     ctx.restore();
   }
+}
 
-  // ---------- Boot: camera + face mesh ----------
-  async function boot() {
-    if (typeof FaceMesh === 'undefined' || typeof Camera === 'undefined') {
-      loadingText.textContent =
-        '얼굴 인식 라이브러리를 불러오지 못했어요. 인터넷 연결을 확인해 주세요.';
-      // Continue without face tracking.
-      finish();
-      return;
-    }
+function drawNoFaceHint() {
+  ctx.save();
+  ctx.font = '600 14px -apple-system, "Pretendard", sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.7)';
+  ctx.textAlign = 'center';
+  ctx.fillText('얼굴이 보이지 않아요. 카메라 앞에 서주세요.', SW * 0.5, SH * 0.5);
+  ctx.restore();
+}
 
-    try {
-      const faceMesh = new FaceMesh({
-        locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`,
-      });
-      faceMesh.setOptions({
-        maxNumFaces: 1,
-        refineLandmarks: false,
-        minDetectionConfidence: 0.5,
-        minTrackingConfidence: 0.5,
-      });
-      faceMesh.onResults((results) => {
-        if (results.multiFaceLandmarks && results.multiFaceLandmarks.length > 0) {
-          updateHeadFromLandmarks(results.multiFaceLandmarks[0]);
-        } else {
-          head.smooth = Math.max(0, head.smooth - 0.02);
-        }
-      });
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
 
-      const camera = new Camera(video, {
-        onFrame: async () => {
-          if (video.readyState >= 2) await faceMesh.send({ image: video });
-        },
-        width: 640,
-        height: 480,
-      });
+// ---------- Reset button ----------
+document.getElementById('reset-btn').addEventListener('click', () => {
+  hair.resetAll(head);
+  for (const h of Object.values(handState)) h.tool = null;
+});
 
-      loadingText.textContent = '카메라 사용 권한을 허용해 주세요.';
-      await camera.start();
-      finish();
-    } catch (err) {
-      console.error(err);
-      loadingText.innerHTML =
-        '카메라를 사용할 수 없어요.<br/>권한을 허용한 뒤 새로고침하거나, 카메라 없이 진행해 주세요.';
-      startBtn.hidden = false;
-      startBtn.textContent = '카메라 없이 시작';
-      startBtn.onclick = () => finish();
-    }
+// ---------- Boot ----------
+const tracker = new VisionTracker(video);
+
+async function startCamera() {
+  loadingText.textContent = '카메라 사용 권한을 허용해 주세요…';
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' },
+    audio: false,
+  });
+  video.srcObject = stream;
+  await new Promise(res => {
+    if (video.readyState >= 2) return res();
+    video.addEventListener('loadeddata', res, { once: true });
+  });
+  await video.play();
+}
+
+async function boot() {
+  try {
+    await loadTools();
+    loadingText.textContent = '얼굴·손 인식 모델을 불러오는 중…';
+    await tracker.init();
+    await startCamera();
+    loading.classList.add('hidden');
+    setTimeout(() => hint.classList.add('fade'), 7000);
+    requestAnimationFrame(frame);
+  } catch (err) {
+    console.error(err);
+    loadingText.innerHTML =
+      '시작할 수 없어요. 카메라 권한과 인터넷 연결을 확인해 주세요.<br/>' +
+      '<small style="opacity:.7">' + (err && err.message ? err.message : err) + '</small>';
+    startBtn.hidden = false;
+    startBtn.textContent = '다시 시도';
+    startBtn.onclick = () => location.reload();
   }
+}
 
-  function finish() {
-    loading.style.display = 'none';
-    requestAnimationFrame(render);
-    setTimeout(() => hint.classList.add('fade'), 5000);
-  }
-
-  // Wait for a tiny tick so layout is settled before booting.
-  window.addEventListener('load', boot);
-})();
+window.addEventListener('load', boot);
