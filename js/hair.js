@@ -183,22 +183,29 @@ export class HairSystem {
   }
 
   /* Bind each strand root to a point on the scalp dome. The dome is an
-     ellipse centered slightly above the face-midline, with horizontal axis
-     equal to the head width and a slightly taller vertical axis so the
-     crown reaches the actual top of the head — keeping the face uncovered. */
+     ellipse whose center sits above the face midline (toward the crown),
+     with horizontal radius from the cheek-to-cheek width and vertical
+     radius from the forehead-to-chin height, so roots cover the actual
+     top of the head and temples — not the chin. */
   bindRoots(head) {
+    const H = head.height || head.width * 1.3;
     const cosA = Math.cos(head.angle);
     const sinA = Math.sin(head.angle);
-    const rx = head.width * 0.50;
-    const ry = head.width * 0.62;
-    const liftY = -head.width * 0.10;
+    const rx = head.width * 0.55;
+    const ry = H * 0.55;
+    const liftY = -H * 0.45;                         // dome center → above forehead
     for (let i = 0; i < this.count; i++) {
-      const t = this.slots[i] * (Math.PI * 0.43);   // ±77° around the crown
+      const t = this.slots[i] * (Math.PI * 0.55);   // ±99°: temples reach below the crown
       const lx = Math.sin(t) * rx;
       const ly = -Math.cos(t) * ry + liftY;
       const x = head.cx + lx * cosA - ly * sinA;
       const y = head.cy + lx * sinA + ly * cosA;
       this.strands[i].setRoot(x, y);
+    }
+    // Debug marker — confirms a fresh build is loaded.
+    if (!this._loggedBindStats) {
+      console.log('[hair] bindRoots v2', { H, rx, ry, liftY });
+      this._loggedBindStats = true;
     }
   }
 

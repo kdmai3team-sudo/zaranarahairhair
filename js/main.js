@@ -94,6 +94,7 @@ function loadTools() {
 const head = {
   cx: SW * 0.5, cy: SH * 0.34,
   width: SW * 0.32,
+  height: SW * 0.42,
   angle: 0,
   detected: false,
   lostFrames: 0,
@@ -103,6 +104,7 @@ function defaultHead() {
   head.cx = SW * 0.5;
   head.cy = SH * 0.34;
   head.width = Math.min(SW, SH) * 0.34;
+  head.height = head.width * 1.3;
   head.angle = 0;
 }
 defaultHead();
@@ -186,16 +188,20 @@ function updateHead() {
   }
   const f = tracker.face;
   const c = vidToCanvas(f.cx, f.cy);
-  // width in canvas px (face span is normalized; use vidScalar-like math)
+  // width / height in canvas px (face span is normalized; use vidScalar-like math)
   const r = vidToCanvas(f.landmarks[234].x, f.landmarks[234].y);
   const l = vidToCanvas(f.landmarks[454].x, f.landmarks[454].y);
+  const fore = vidToCanvas(f.landmarks[10].x, f.landmarks[10].y);
+  const chin = vidToCanvas(f.landmarks[152].x, f.landmarks[152].y);
   const widthPx = Math.hypot(l.x - r.x, l.y - r.y);
+  const heightPx = Math.hypot(chin.x - fore.x, chin.y - fore.y);
   const anglePx = Math.atan2(l.y - r.y, l.x - r.x);
 
   const k = head.detected ? 0.32 : 1.0;
   head.cx += (c.x - head.cx) * k;
   head.cy += (c.y - head.cy) * k;
   head.width += (widthPx - head.width) * k;
+  head.height += (heightPx - head.height) * k;
   head.angle += (anglePx - head.angle) * k;
   head.detected = true;
   head.lostFrames = 0;
@@ -401,17 +407,21 @@ function drawVignette() {
 }
 
 function drawScalpShadow() {
+  // Sit the shadow on the scalp / crown so it darkens the hair mass,
+  // not the face. cy is in head-local coords (negative = up toward crown).
+  const H = head.height || head.width * 1.3;
+  const cy = -H * 0.40;
   ctx.save();
   ctx.translate(head.cx, head.cy);
   ctx.rotate(head.angle);
-  const g = ctx.createRadialGradient(0, -head.width * 0.04, head.width * 0.1,
-                                     0, 0, head.width * 0.7);
-  g.addColorStop(0, 'rgba(20, 14, 10, 0.65)');
+  const g = ctx.createRadialGradient(0, cy, head.width * 0.10,
+                                     0, cy, H * 0.55);
+  g.addColorStop(0, 'rgba(20, 14, 10, 0.55)');
   g.addColorStop(1, 'rgba(20, 14, 10, 0)');
   ctx.fillStyle = g;
   ctx.beginPath();
-  ctx.ellipse(0, -head.width * 0.04,
-              head.width * 0.55, head.width * 0.42, 0, 0, Math.PI * 2);
+  ctx.ellipse(0, cy,
+              head.width * 0.55, H * 0.42, 0, 0, Math.PI * 2);
   ctx.fill();
   ctx.restore();
 }

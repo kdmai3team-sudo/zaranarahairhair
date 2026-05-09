@@ -94,6 +94,7 @@ function mirrorFace(lm) {
     cx: (right.x + left.x) * 0.5,
     cy: (fore.y + chin.y) * 0.5,
     width: Math.hypot(left.x - right.x, left.y - right.y),
+    height: Math.hypot(chin.x - fore.x, chin.y - fore.y),
     angle: Math.atan2(left.y - right.y, left.x - right.x),
     landmarks: flip,
   };
