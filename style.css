@@ -1,0 +1,209 @@
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html, body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #0a0a0f;
+  color: #fff;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Pretendard",
+    "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+  user-select: none;
+  touch-action: none;
+}
+
+.stage {
+  position: relative;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: radial-gradient(ellipse at center, #1a1530 0%, #0a0a0f 100%);
+}
+
+#video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transform: scaleX(-1);
+  filter: brightness(0.85) saturate(1.05);
+}
+
+#canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+}
+
+#canvas.grabbing {
+  cursor: grabbing;
+}
+
+#canvas.tool-scissors {
+  cursor: crosshair;
+}
+
+#canvas.tool-perm {
+  cursor: cell;
+}
+
+.overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(10, 10, 15, 0.85);
+  backdrop-filter: blur(8px);
+  z-index: 10;
+}
+
+.loading-card {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  padding: 32px 40px;
+  border-radius: 20px;
+  text-align: center;
+  max-width: 360px;
+}
+
+.loading-card p {
+  font-size: 15px;
+  margin: 16px 0 8px;
+  opacity: 0.85;
+  line-height: 1.5;
+}
+
+.spinner {
+  width: 36px;
+  height: 36px;
+  margin: 0 auto;
+  border: 3px solid rgba(255, 255, 255, 0.15);
+  border-top-color: #d8a3ff;
+  border-radius: 50%;
+  animation: spin 0.9s linear infinite;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+#start-btn {
+  margin-top: 16px;
+  padding: 12px 28px;
+  font-size: 15px;
+  font-weight: 600;
+  color: #1a1530;
+  background: linear-gradient(135deg, #ffd1dc 0%, #d8a3ff 100%);
+  border: none;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: transform 0.15s ease;
+}
+
+#start-btn:hover { transform: translateY(-1px); }
+#start-btn:active { transform: translateY(0); }
+
+.hud {
+  position: absolute;
+  left: 0;
+  right: 0;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.hud.top {
+  top: 0;
+  flex-direction: column;
+  align-items: center;
+  padding: 20px 16px 0;
+}
+
+.hud.bottom {
+  bottom: 0;
+  padding: 0 16px 24px;
+}
+
+.title {
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.6);
+}
+
+.hint {
+  margin-top: 6px;
+  font-size: 13px;
+  opacity: 0.75;
+  text-shadow: 0 2px 8px rgba(0, 0, 0, 0.6);
+  transition: opacity 0.4s ease;
+}
+
+.hint.fade {
+  opacity: 0;
+}
+
+.tools {
+  pointer-events: auto;
+  display: flex;
+  gap: 10px;
+  background: rgba(20, 18, 30, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  backdrop-filter: blur(12px);
+  padding: 10px;
+  border-radius: 18px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.4);
+}
+
+.tool {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 64px;
+  height: 64px;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.05);
+  border-radius: 14px;
+  color: #fff;
+  cursor: pointer;
+  transition: all 0.18s ease;
+  font-family: inherit;
+}
+
+.tool:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.tool.active {
+  background: linear-gradient(135deg, rgba(216, 163, 255, 0.28), rgba(255, 209, 220, 0.28));
+  border-color: rgba(216, 163, 255, 0.5);
+  box-shadow: 0 0 0 2px rgba(216, 163, 255, 0.2) inset;
+}
+
+.tool .emoji {
+  font-size: 22px;
+  line-height: 1;
+}
+
+.tool .label {
+  font-size: 11px;
+  opacity: 0.85;
+  margin-top: 4px;
+}
+
+@media (max-width: 480px) {
+  .tool { width: 56px; height: 56px; }
+  .tool .emoji { font-size: 20px; }
+  .tool .label { font-size: 10px; }
+}

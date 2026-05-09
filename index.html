@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>자라나라 머리머리 — 셀프 미용실</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="stage">
+    <video id="video" autoplay muted playsinline></video>
+    <canvas id="canvas"></canvas>
+
+    <div id="loading" class="overlay">
+      <div class="loading-card">
+        <div class="spinner"></div>
+        <p id="loading-text">카메라와 얼굴 인식을 준비하고 있어요…</p>
+        <button id="start-btn" hidden>시작하기</button>
+      </div>
+    </div>
+
+    <div class="hud top">
+      <div class="title">자라나라 머리머리</div>
+      <div class="hint" id="hint">머리카락을 손으로 잡고 들어올려보세요</div>
+    </div>
+
+    <div class="hud bottom">
+      <div class="tools">
+        <button class="tool active" data-tool="hand" title="손으로 잡기">
+          <span class="emoji">✋</span>
+          <span class="label">손</span>
+        </button>
+        <button class="tool" data-tool="scissors" title="가위로 자르기">
+          <span class="emoji">✂️</span>
+          <span class="label">가위</span>
+        </button>
+        <button class="tool" data-tool="perm" title="파마하기">
+          <span class="emoji">🌀</span>
+          <span class="label">파마</span>
+        </button>
+        <button class="tool" data-tool="reset" title="처음으로">
+          <span class="emoji">↺</span>
+          <span class="label">리셋</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js" crossorigin="anonymous"></script>
+  <script src="js/hair.js"></script>
+  <script src="js/main.js"></script>
+</body>
+</html>
