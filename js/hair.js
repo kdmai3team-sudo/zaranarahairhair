@@ -195,7 +195,7 @@ export class HairSystem {
     const ry = H * 0.55;
     const liftY = -H * 0.45;                         // dome center → above forehead
     for (let i = 0; i < this.count; i++) {
-      const t = this.slots[i] * (Math.PI * 0.55);   // ±99°: temples reach below the crown
+      const t = this.slots[i] * (Math.PI * 0.39);   // ±70°: roots cluster around the crown so hair falls down the face
       const lx = Math.sin(t) * rx;
       const ly = -Math.cos(t) * ry + liftY;
       const x = head.cx + lx * cosA - ly * sinA;

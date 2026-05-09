@@ -126,7 +126,7 @@ function vidScalar(n) {
 }
 
 // ---------- Hair ----------
-const hair = new HairSystem({ count: 140 });
+const hair = new HairSystem({ count: 350 });
 hair.bindRoots(head);
 for (const s of hair.strands) s.reset(s.points[0].x, s.points[0].y);
 
